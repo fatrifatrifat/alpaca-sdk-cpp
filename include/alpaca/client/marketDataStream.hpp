@@ -2,9 +2,9 @@
 #include <alpaca/client/environment.hpp>
 #include <alpaca/client/websocketClient.hpp>
 #include <alpaca/models/streaming/marketdata.hpp>
-#include <alpaca/models/streaming/serialize.hpp>
 #include <atomic>
 #include <format>
+#include <glaze/glaze.hpp>
 #include <string>
 #include <vector>
 
@@ -45,8 +45,8 @@ private:
   enum class State { Disconnected, Connecting, Authenticated, Subscribed };
 
   void OnMessage(const std::string &raw) {
-    std::vector<MarketDataMsgWire> msgs;
-    auto err = glz::read<glz::opts{.error_on_unknown_keys = false}>(msgs, raw);
+    std::vector<glz::generic> msgs;
+    auto err = glz::read_json(msgs, raw);
     if (err) {
       if (cbs_.onError)
         cbs_.onError(
@@ -54,55 +54,82 @@ private:
       return;
     }
 
-    for (auto &wire : msgs) {
-      if (wire.type == "success") {
-        if (wire.msg == "connected") {
+    for (auto &elem : msgs) {
+      const auto *pobj = elem.get_if<glz::generic::object_t>();
+      if (!pobj)
+        continue;
+      const auto &obj = *pobj;
+
+      auto str = [&](std::string_view key) -> std::string {
+        auto it = obj.find(key);
+        if (it == obj.end())
+          return {};
+        const auto *s = it->second.get_if<std::string>();
+        return s ? *s : "";
+      };
+      auto dbl = [&](std::string_view key) -> double {
+        auto it = obj.find(key);
+        if (it == obj.end())
+          return 0.0;
+        const auto *d = it->second.get_if<double>();
+        return d ? *d : 0.0;
+      };
+      auto i64 = [&](std::string_view key) -> int64_t {
+        return static_cast<int64_t>(dbl(key));
+      };
+
+      const std::string T = str("T");
+
+      if (T == "success") {
+        const std::string msg = str("msg");
+        if (msg == "connected") {
           SendAuth();
-        } else if (wire.msg == "authenticated") {
+        } else if (msg == "authenticated") {
           state_ = State::Authenticated;
           if (cbs_.onConnected)
             cbs_.onConnected();
           SendSubscribe();
         }
-      } else if (wire.type == "subscription") {
+      } else if (T == "subscription") {
         state_ = State::Subscribed;
-      } else if (wire.type == "error") {
+      } else if (T == "error") {
         if (cbs_.onError)
-          cbs_.onError(APIError{ErrorCode::Connection, wire.msg, wire.code});
-      } else if (wire.type == "t") {
+          cbs_.onError(APIError{ErrorCode::Connection, str("msg"),
+                                static_cast<int>(dbl("code"))});
+      } else if (T == "t") {
         if (cbs_.onTrade) {
           StreamTrade t;
-          t.symbol = wire.symbol;
-          t.timestamp = wire.timestamp;
-          t.price = wire.price;
-          t.size = wire.tradeSize;
-          t.exchange = wire.exchange;
-          t.tape = wire.tape;
+          t.symbol = str("S");
+          t.timestamp = str("t");
+          t.exchange = str("x");
+          t.tape = str("z");
+          t.price = dbl("p");
+          t.size = i64("s");
           cbs_.onTrade(std::move(t));
         }
-      } else if (wire.type == "q") {
+      } else if (T == "q") {
         if (cbs_.onQuote) {
           StreamQuote q;
-          q.symbol = wire.symbol;
-          q.timestamp = wire.timestamp;
-          q.askPrice = wire.askPrice;
-          q.bidPrice = wire.bidPrice;
-          q.askSize = wire.askSize;
-          q.bidSize = wire.bidSize;
+          q.symbol = str("S");
+          q.timestamp = str("t");
+          q.askPrice = dbl("ap");
+          q.bidPrice = dbl("bp");
+          q.askSize = i64("as");
+          q.bidSize = i64("bs");
           cbs_.onQuote(std::move(q));
         }
-      } else if (wire.type == "b") {
+      } else if (T == "b") {
         if (cbs_.onBar) {
           StreamBar b;
-          b.symbol = wire.symbol;
-          b.timestamp = wire.timestamp;
-          b.open = wire.barOpen;
-          b.high = wire.barHigh;
-          b.low = wire.barLow;
-          b.close = wire.barClose;
-          b.vwap = wire.barVwap;
-          b.volume = wire.barVolume;
-          b.numTrades = wire.barNumTrades;
+          b.symbol = str("S");
+          b.timestamp = str("t");
+          b.open = dbl("o");
+          b.high = dbl("h");
+          b.low = dbl("l");
+          b.close = dbl("c");
+          b.vwap = dbl("vw");
+          b.volume = i64("v");
+          b.numTrades = i64("n");
           cbs_.onBar(std::move(b));
         }
       }
@@ -111,10 +138,8 @@ private:
   }
 
   void SendAuth() {
-    std::string msg =
-        std::format(R"({{"action":"auth","key":"{}","secret":"{}"}})",
-                    env_.GetID(), env_.GetSecret());
-    ws_.Send(msg);
+    ws_.Send(std::format(R"({{"action":"auth","key":"{}","secret":"{}"}})",
+                         env_.GetID(), env_.GetSecret()));
   }
 
   void SendSubscribe() {
